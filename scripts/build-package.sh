@@ -1,0 +1,61 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+required_variables=(
+  CLOUDFLARED_TAG
+  CLOUDFLARED_VERSION
+  CLOUDFLARED_SOURCE_HASH
+  OPENWRT_VERSION
+  SDK_TARGET
+  PACKAGE_ARCH
+)
+
+for variable in "${required_variables[@]}"; do
+  if [[ -z "${!variable:-}" ]]; then
+    printf 'Missing required environment variable: %s\n' "$variable" >&2
+    exit 2
+  fi
+done
+
+sdk_base="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${SDK_TARGET}"
+sdk_file="$(curl --fail --location --silent --show-error "${sdk_base}/" | grep -oE 'openwrt-sdk-[^"/]+Linux-x86_64\.tar\.zst' | sort -u | head -n 1 || true)"
+
+if [[ -z "$sdk_file" ]]; then
+  printf 'Could not find an SDK archive at %s/\n' "$sdk_base" >&2
+  exit 1
+fi
+
+curl --fail --location --retry 3 "${sdk_base}/${sdk_file}" --output sdk.tar.zst
+tar --zstd -xf sdk.tar.zst
+
+sdk_dir="$(tar --zstd -tf sdk.tar.zst | cut -d / -f 1 | sort -u | head -n 1)"
+cd "$sdk_dir"
+
+./scripts/feeds update packages
+./scripts/feeds install -p packages cloudflared
+
+package_dir="package/feeds/packages/cloudflared"
+makefile="${package_dir}/Makefile"
+
+if [[ ! -f "$makefile" ]]; then
+  printf 'Official cloudflared package was not installed at %s\n' "$makefile" >&2
+  exit 1
+fi
+
+# Keep OpenWrt's package implementation and change only its pinned upstream source.
+sed -i \
+  -e "s/^PKG_VERSION:=.*/PKG_VERSION:=${CLOUDFLARED_VERSION}/" \
+  -e "s/^PKG_HASH:=.*/PKG_HASH:=${CLOUDFLARED_SOURCE_HASH}/" \
+  "$makefile"
+
+make defconfig
+make "package/feeds/packages/cloudflared/compile" V=s
+
+package_file="$(find bin/packages -type f -name 'cloudflared-*.apk' -print -quit)"
+if [[ -z "$package_file" ]]; then
+  printf 'cloudflared APK was not produced\n' >&2
+  exit 1
+fi
+
+mkdir -p ../dist
+cp "$package_file" "../dist/cloudflared_${CLOUDFLARED_VERSION}-r1_openwrt-${OPENWRT_VERSION}_${PACKAGE_ARCH}.apk"
