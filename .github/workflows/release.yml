@@ -1,0 +1,208 @@
+name: Track Cloudflared and Release
+
+on:
+  schedule:
+    - cron: "17 */12 * * *"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: Cloudflare cloudflared tag to build (defaults to the latest release)
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: cloudflared-release
+  cancel-in-progress: false
+
+env:
+  OPENWRT_SERIES: "25.12"
+
+jobs:
+  prepare:
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.release.outputs.tag }}
+      version: ${{ steps.release.outputs.version }}
+      source_hash: ${{ steps.source.outputs.source_hash }}
+      openwrt_version: ${{ steps.release.outputs.openwrt_version }}
+      release_tag: ${{ steps.release.outputs.release_tag }}
+      exists: ${{ steps.release.outputs.exists }}
+    steps:
+      - name: Resolve and verify upstream release
+        id: release
+        uses: actions/github-script@v8
+        env:
+          TAG_INPUT: ${{ inputs.tag }}
+          OPENWRT_SERIES: ${{ env.OPENWRT_SERIES }}
+        with:
+          script: |
+            const tagInput = (process.env.TAG_INPUT || '').trim();
+            let tag = tagInput;
+
+            if (!tag) {
+              const { data } = await github.rest.repos.getLatestRelease({
+                owner: 'cloudflare',
+                repo: 'cloudflared'
+              });
+              tag = data.tag_name;
+            }
+
+            const version = tag.replace(/^v/, '');
+            const seriesPattern = new RegExp(`^v${process.env.OPENWRT_SERIES.replace('.', '\\.')}\\.\\d+$`);
+            const { data: openwrtReleases } = await github.rest.repos.listReleases({
+              owner: 'openwrt',
+              repo: 'openwrt',
+              per_page: 100
+            });
+            const openwrtRelease = openwrtReleases.find((release) =>
+              !release.draft && !release.prerelease && seriesPattern.test(release.tag_name)
+            );
+
+            if (!openwrtRelease) {
+              throw new Error(`Could not find a stable OpenWrt ${process.env.OPENWRT_SERIES}.x release.`);
+            }
+
+            const openwrtVersion = openwrtRelease.tag_name.replace(/^v/, '');
+            const releaseTag = `openwrt-${openwrtVersion}-cloudflared-${version}`;
+            let exists = 'false';
+
+            try {
+              await github.rest.repos.getReleaseByTag({
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                tag: releaseTag
+              });
+              exists = 'true';
+            } catch (error) {
+              if (error.status !== 404) throw error;
+            }
+
+            core.setOutput('tag', tag);
+            core.setOutput('version', version);
+            core.setOutput('openwrt_version', openwrtVersion);
+            core.setOutput('release_tag', releaseTag);
+            core.setOutput('exists', exists);
+
+      - name: Download upstream source and calculate hash
+        if: steps.release.outputs.exists == 'false'
+        id: source
+        env:
+          TAG: ${{ steps.release.outputs.tag }}
+        run: |
+          curl --fail --location --retry 3 \
+            "https://codeload.github.com/cloudflare/cloudflared/tar.gz/${TAG}" \
+            --output cloudflared.tar.gz
+          printf 'source_hash=%s\n' "$(sha256sum cloudflared.tar.gz | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+
+  build:
+    needs: prepare
+    if: needs.prepare.outputs.exists == 'false'
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - sdk_target: mediatek/filogic
+            package_arch: aarch64_cortex-a53
+          - sdk_target: ipq40xx/generic
+            package_arch: arm_cortex-a7_neon-vfpv4
+    steps:
+      - uses: actions/checkout@v6
+      - name: Build cloudflared APK
+        env:
+          CLOUDFLARED_TAG: ${{ needs.prepare.outputs.tag }}
+          CLOUDFLARED_VERSION: ${{ needs.prepare.outputs.version }}
+          CLOUDFLARED_SOURCE_HASH: ${{ needs.prepare.outputs.source_hash }}
+          OPENWRT_VERSION: ${{ needs.prepare.outputs.openwrt_version }}
+          SDK_TARGET: ${{ matrix.sdk_target }}
+          PACKAGE_ARCH: ${{ matrix.package_arch }}
+        run: ./scripts/build-package.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: cloudflared-${{ matrix.package_arch }}
+          path: dist/*
+          if-no-files-found: error
+
+  publish:
+    needs:
+      - prepare
+      - build
+    if: needs.prepare.outputs.exists == 'false' && needs.build.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v7
+        with:
+          path: release-assets
+          merge-multiple: true
+      - name: Generate checksums
+        working-directory: release-assets
+        run: sha256sum ./*.apk > SHA256SUMS
+      - name: Generate release notes
+        uses: actions/github-script@v8
+        env:
+          CLOUDFLARED_TAG: ${{ needs.prepare.outputs.tag }}
+          CLOUDFLARED_VERSION: ${{ needs.prepare.outputs.version }}
+          OPENWRT_VERSION: ${{ needs.prepare.outputs.openwrt_version }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+        with:
+          script: |
+            const fs = require('fs');
+            const path = require('path');
+            const assetsDirectory = path.join(process.env.GITHUB_WORKSPACE, 'release-assets');
+            const metadataFiles = fs.readdirSync(assetsDirectory)
+              .filter((file) => file.startsWith('metadata-') && file.endsWith('.json'));
+
+            if (!metadataFiles.length) {
+              throw new Error('No build metadata was found for the release assets.');
+            }
+
+            const packages = metadataFiles
+              .map((file) => JSON.parse(fs.readFileSync(path.join(assetsDirectory, file), 'utf8')))
+              .sort((left, right) => left.sdk_target.localeCompare(right.sdk_target));
+            const { data: upstream } = await github.rest.repos.getReleaseByTag({
+              owner: 'cloudflare',
+              repo: 'cloudflared',
+              tag: process.env.CLOUDFLARED_TAG
+            });
+            const releaseUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/releases/download/${process.env.RELEASE_TAG}`;
+            const rows = packages.map((pkg) =>
+              `| ${pkg.openwrt_version} · ${pkg.sdk_target} | ${pkg.package_arch} | [${pkg.package_file}](${releaseUrl}/${pkg.package_file}) |`
+            );
+            const notes = [
+              `# cloudflared ${process.env.CLOUDFLARED_VERSION}`,
+              '',
+              `Built from Cloudflare's official [${upstream.name || upstream.tag_name}](https://github.com/cloudflare/cloudflared/releases/tag/${process.env.CLOUDFLARED_TAG}) release using the matching OpenWrt ${process.env.OPENWRT_VERSION} SDK.`,
+              '',
+              '## OpenWrt Packages',
+              '',
+              '| OpenWrt base | Architecture | Package |',
+              '| --- | --- | --- |',
+              ...rows,
+              '',
+              'Verify the matching asset with `SHA256SUMS`, then install it with:',
+              '',
+              '```sh',
+              'apk add --upgrade --allow-untrusted ./cloudflared-*.apk',
+              '/etc/init.d/cloudflared restart',
+              '```',
+              '',
+              '## Upstream Release Notes',
+              '',
+              upstream.body || 'Cloudflare did not provide release notes for this version.',
+              ''
+            ].join('\n');
+
+            fs.writeFileSync(path.join(assetsDirectory, 'RELEASE.md'), notes);
+      - name: Publish GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: |
+          gh release create "$RELEASE_TAG" release-assets/*.apk release-assets/SHA256SUMS \
+            --title "OpenWrt cloudflared $VERSION" \
+            --notes-file release-assets/RELEASE.md
