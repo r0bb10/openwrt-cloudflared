@@ -111,6 +111,12 @@ jobs:
             package_arch: arm_cortex-a7_neon-vfpv4
     steps:
       - uses: actions/checkout@v6
+      - name: Install latest stable Go
+        uses: actions/setup-go@v7
+        with:
+          go-version: stable
+          check-latest: true
+          cache: false
       - name: Build cloudflared APK
         env:
           CLOUDFLARED_TAG: ${{ needs.prepare.outputs.tag }}

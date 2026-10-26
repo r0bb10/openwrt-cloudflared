@@ -17,6 +17,13 @@ for variable in "${required_variables[@]}"; do
   fi
 done
 
+# Capture setup-go's compiler before OpenWrt replaces PATH with its host tools.
+# A command-line make variable overrides the SDK's GO_BIN_PATH assignment and
+# is propagated into recursive make calls. Target/cgo settings stay SDK-owned.
+# Defer PATH expansion to make so its SDK toolchain directories are retained.
+host_go_bin="$(go env GOROOT)/bin"
+"${host_go_bin}/go" version
+
 sdk_base="https://downloads.openwrt.org/releases/${OPENWRT_VERSION}/targets/${SDK_TARGET}"
 sdk_file="$(curl --fail --location --silent --show-error "${sdk_base}/" | grep -oE 'openwrt-sdk-[^"/]+Linux-x86_64\.tar\.zst' | sort -u | head -n 1 || true)"
 
@@ -49,7 +56,8 @@ sed -i \
   "$makefile"
 
 make defconfig
-make "package/feeds/packages/cloudflared/compile" V=s
+make "package/feeds/packages/cloudflared/compile" V=s \
+  "GO_BIN_PATH=PATH=${host_go_bin}:\$(PATH)"
 
 package_file="$(find bin/packages -type f -name 'cloudflared-*.apk' -print -quit)"
 if [[ -z "$package_file" ]]; then
