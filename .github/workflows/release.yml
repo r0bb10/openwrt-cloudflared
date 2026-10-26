@@ -19,6 +19,9 @@ concurrency:
 
 env:
   OPENWRT_SERIES: "25.12"
+  BUILD_TARGETS: >-
+    [{"sdk_target":"mediatek/filogic","package_arch":"aarch64_cortex-a53"},
+     {"sdk_target":"ipq40xx/generic","package_arch":"arm_cortex-a7_neon-vfpv4"}]
 
 jobs:
   prepare:
@@ -30,6 +33,7 @@ jobs:
       openwrt_version: ${{ steps.release.outputs.openwrt_version }}
       release_tag: ${{ steps.release.outputs.release_tag }}
       exists: ${{ steps.release.outputs.exists }}
+      targets: ${{ steps.release.outputs.targets }}
     steps:
       - name: Resolve and verify upstream release
         id: release
@@ -37,6 +41,7 @@ jobs:
         env:
           TAG_INPUT: ${{ inputs.tag }}
           OPENWRT_SERIES: ${{ env.OPENWRT_SERIES }}
+          BUILD_TARGETS: ${{ env.BUILD_TARGETS }}
         with:
           script: |
             const tagInput = (process.env.TAG_INPUT || '').trim();
@@ -66,16 +71,25 @@ jobs:
             }
 
             const openwrtVersion = openwrtRelease.tag_name.replace(/^v/, '');
-            const releaseTag = `openwrt-${openwrtVersion}-cloudflared-${version}`;
+            const releaseTag = version;
+            const targets = JSON.parse(process.env.BUILD_TARGETS);
             let exists = 'false';
 
             try {
-              await github.rest.repos.getReleaseByTag({
+              const { data: release } = await github.rest.repos.getReleaseByTag({
                 owner: context.repo.owner,
                 repo: context.repo.repo,
                 tag: releaseTag
               });
-              exists = 'true';
+              const assets = await github.paginate(github.rest.repos.listReleaseAssets, {
+                owner: context.repo.owner,
+                repo: context.repo.repo,
+                release_id: release.id,
+                per_page: 100
+              });
+              exists = String(!release.draft && targets.every((target) => assets.some((asset) =>
+                asset.name === `cloudflared_${version}-r1_openwrt-${openwrtVersion}_${target.package_arch}.apk`
+              )));
             } catch (error) {
               if (error.status !== 404) throw error;
             }
@@ -85,6 +99,7 @@ jobs:
             core.setOutput('openwrt_version', openwrtVersion);
             core.setOutput('release_tag', releaseTag);
             core.setOutput('exists', exists);
+            core.setOutput('targets', JSON.stringify(targets));
 
       - name: Download upstream source and calculate hash
         if: steps.release.outputs.exists == 'false'
@@ -104,11 +119,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - sdk_target: mediatek/filogic
-            package_arch: aarch64_cortex-a53
-          - sdk_target: ipq40xx/generic
-            package_arch: arm_cortex-a7_neon-vfpv4
+        include: ${{ fromJSON(needs.prepare.outputs.targets) }}
     steps:
       - uses: actions/checkout@v6
       - name: Install latest stable Go
@@ -143,15 +154,9 @@ jobs:
         with:
           path: release-assets
           merge-multiple: true
-      - name: Generate checksums
-        working-directory: release-assets
-        run: sha256sum ./*.apk > SHA256SUMS
       - name: Generate release notes
         uses: actions/github-script@v8
         env:
-          CLOUDFLARED_TAG: ${{ needs.prepare.outputs.tag }}
-          CLOUDFLARED_VERSION: ${{ needs.prepare.outputs.version }}
-          OPENWRT_VERSION: ${{ needs.prepare.outputs.openwrt_version }}
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
         with:
           script: |
@@ -168,38 +173,21 @@ jobs:
             const packages = metadataFiles
               .map((file) => JSON.parse(fs.readFileSync(path.join(assetsDirectory, file), 'utf8')))
               .sort((left, right) => left.sdk_target.localeCompare(right.sdk_target));
-            const { data: upstream } = await github.rest.repos.getReleaseByTag({
-              owner: 'cloudflare',
-              repo: 'cloudflared',
-              tag: process.env.CLOUDFLARED_TAG
-            });
-            const releaseUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}/releases/download/${process.env.RELEASE_TAG}`;
-            const rows = packages.map((pkg) =>
-              `| ${pkg.openwrt_version} · ${pkg.sdk_target} | ${pkg.package_arch} | [${pkg.package_file}](${releaseUrl}/${pkg.package_file}) |`
-            );
-            const notes = [
-              `# cloudflared ${process.env.CLOUDFLARED_VERSION}`,
-              '',
-              `Built from Cloudflare's official [${upstream.name || upstream.tag_name}](https://github.com/cloudflare/cloudflared/releases/tag/${process.env.CLOUDFLARED_TAG}) release using the matching OpenWrt ${process.env.OPENWRT_VERSION} SDK.`,
-              '',
-              '## OpenWrt Packages',
-              '',
-              '| OpenWrt base | Architecture | Package |',
-              '| --- | --- | --- |',
-              ...rows,
-              '',
-              'Verify the matching asset with `SHA256SUMS`, then install it with:',
+            const repositoryUrl = `https://github.com/${context.repo.owner}/${context.repo.repo}`;
+            const notes = packages.map((pkg) => [
+              `### OpenWrt ${pkg.openwrt_version} · ${pkg.sdk_target} · ${pkg.package_arch}`,
               '',
               '```sh',
-              'apk add --upgrade --allow-untrusted ./cloudflared-*.apk',
+              'cd /tmp',
+              'curl -fL -o cloudflared.apk \\',
+              `  ${repositoryUrl}/\\`,
+              `releases/download/${process.env.RELEASE_TAG}/\\`,
+              pkg.package_file,
+              'apk add --upgrade --allow-untrusted ./cloudflared.apk',
               '/etc/init.d/cloudflared restart',
               '```',
-              '',
-              '## Upstream Release Notes',
-              '',
-              upstream.body || 'Cloudflare did not provide release notes for this version.',
               ''
-            ].join('\n');
+            ].join('\n')).join('\n');
 
             fs.writeFileSync(path.join(assetsDirectory, 'RELEASE.md'), notes);
       - name: Publish GitHub release
@@ -209,6 +197,11 @@ jobs:
           RELEASE_TAG: ${{ needs.prepare.outputs.release_tag }}
           VERSION: ${{ needs.prepare.outputs.version }}
         run: |
-          gh release create "$RELEASE_TAG" release-assets/*.apk release-assets/SHA256SUMS \
-            --title "OpenWrt cloudflared $VERSION" \
-            --notes-file release-assets/RELEASE.md
+          if gh release view "$RELEASE_TAG" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" release-assets/*.apk --clobber
+            gh release edit "$RELEASE_TAG" --title "$VERSION" \
+              --notes-file release-assets/RELEASE.md --draft=false
+          else
+            gh release create "$RELEASE_TAG" release-assets/*.apk \
+              --title "$VERSION" --notes-file release-assets/RELEASE.md
+          fi

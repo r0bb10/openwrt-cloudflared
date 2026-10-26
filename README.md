@@ -19,14 +19,18 @@ The installed APK package name is `cloudflared`. Release assets include the
 OpenWrt version and package architecture, for example
 `cloudflared_2026.7.2-r1_openwrt-25.12.6_aarch64_cortex-a53.apk`.
 
+Release tags and titles use only the Cloudflare version, e.g. `2026.10.4`.
+Release notes contain per-target download and install commands. Configure targets
+in `BUILD_TARGETS` in `.github/workflows/release.yml`; newer OpenWrt builds are
+uploaded to the same Cloudflare release.
+
 ## Manual installation
 
-Download the matching APK and `SHA256SUMS` from a release, verify the checksum,
-then install it over SSH:
+Download only the APK matching your OpenWrt version and architecture from a
+release, then install it over SSH:
 
 ```sh
 cd /tmp
-sha256sum -c SHA256SUMS
 apk add --upgrade --allow-untrusted ./cloudflared_*.apk
 /etc/init.d/cloudflared restart
 ```
